@@ -53,5 +53,6 @@ That's all, you are ready to go :)
 # What it does exactly?
 1. Reads the prefixes in IPAM module and for each subnet makes a ping scan. By default all prefixes are scanned; optionally, pick one or more specific prefixes to scan from the "Prefixes" dropdown when running the script.
 2. Every responding address is added into the ip address IPAM module with DNS resolution.
-4. If an address exists in Netbox but is not pingable, it is marked as "Deprecated", if DNS resolution is changed then it's updated.
-5. Subnets marked as "Reserved" are not scanned.
+3. If an address exists in Netbox but is not pingable, it is marked as "Deprecated", if DNS resolution is changed then it's updated.
+4. Subnets marked as "Reserved" are not scanned.
+5. Addresses marked as "Reserved" or "DHCP" in Netbox keep that status regardless of ping result (never flipped to "Active" or "Deprecated"); their DNS name is still kept in sync.
