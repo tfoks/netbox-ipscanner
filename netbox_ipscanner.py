@@ -1,17 +1,25 @@
 import os, pynetbox, urllib3, networkscan, socket, ipaddress
-from extras.scripts import Script
+from extras.scripts import Script, MultiObjectVar
+from ipam.models import Prefix
 
 TOKEN = os.environ['NETBOX_IPSCANNER_TOKEN']
 
 NETBOXURL='https://your.netbox.address'
 
+PROTECTED_STATUSES = ('reserved', 'dhcp') # statuses this script must never overwrite
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning) # disable safety warnings
 
 class IpScan(Script):
-    # optional variables in UI here!
     class Meta:
         name = "IP Scanner"
         description = "Scans available prefixes and updates ip addresses in IPAM Module"
+
+    prefixes = MultiObjectVar(
+        model=Prefix,
+        required=False,
+        description="Prefixes to scan. Leave empty to scan all prefixes (except those marked Reserved)."
+    )
 
     def run(self, data, commit):
 
@@ -31,7 +39,11 @@ class IpScan(Script):
         nb = pynetbox.api(NETBOXURL, token=TOKEN)
         nb.http_session.verify = False # disable certificate checking
 
-        subnets = nb.ipam.prefixes.all()  # extracts all prefixes, in format x.x.x.x/yy
+        selected_prefixes = data.get('prefixes')
+        if selected_prefixes: # only scan the prefixes picked in the UI
+            subnets = nb.ipam.prefixes.filter(id=[p.id for p in selected_prefixes])
+        else: # nothing picked, fall back to scanning everything
+            subnets = nb.ipam.prefixes.all()  # extracts all prefixes, in format x.x.x.x/yy
 
         for subnet in subnets:
             if str(subnet.status) == 'Reserved': # Do not scan reserved subnets
@@ -56,7 +68,7 @@ class IpScan(Script):
                 if netbox_address != None: # if the ip exists in netbox // if none exists, leave it to discover
                     if str(netbox_address).rpartition('/')[0] in scan.list_of_hosts_found:  # if he is in the list of "alive"
                         pass # do nothing: It exists in NB and is in the pinged list: ok continue, you will see it later when you cycle the ip addresses that have responded whether to update something
-                    elif netbox_address.status.value != 'deprecated': # if it exists in netbox, is NOT in the list, and isn't already deprecated, mark it as deprecated
+                    elif netbox_address.status.value != 'deprecated' and netbox_address.status.value not in PROTECTED_STATUSES: # if it exists in netbox, is NOT in the list, and isn't already deprecated/protected, mark it as deprecated
                         self.log_failure(f"Host {str(netbox_address)} exists in netbox but not responding --> DEPRECATED")
                         nb.ipam.ip_addresses.update([{'id':netbox_address.id, 'status':'deprecated'},])
             ####
@@ -70,7 +82,7 @@ class IpScan(Script):
                 current_in_netbox = netbox_addresses.get(str(address1))
                 #self.log_debug(f'pinged ip: {address1} mask: {mask} --> {ip_mask} // extracted ip from netbox: {current_in_netbox}')
                 if current_in_netbox != None: # the pinged address is already present in the Netbox, mark it as Active and check the name if it has changed
-                    if current_in_netbox.status.value != "active":
+                    if current_in_netbox.status.value != "active" and current_in_netbox.status.value not in PROTECTED_STATUSES:
                         nb.ipam.ip_addresses.update([{'id':current_in_netbox.id, 'status':'active'},])
                     name = reverse_lookup(address1) # name resolution from DNS
                     if current_in_netbox.dns_name.lower() == name.lower(): # the names in Netbox and DNS match, do nothing
