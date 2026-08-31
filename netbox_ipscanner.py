@@ -1,7 +1,7 @@
-import pynetbox, urllib3, networkscan, socket, ipaddress
+import os, pynetbox, urllib3, networkscan, socket, ipaddress
 from extras.scripts import Script
 
-TOKEN='xxx'
+TOKEN = os.environ['NETBOX_IPSCANNER_TOKEN']
 
 NETBOXURL='https://your.netbox.address'
 
@@ -43,20 +43,20 @@ class IpScan(Script):
             scan.run()
             self.log_info(f'Scan of {subnet} done.')
 
-            # extract address info from Netbox
+            # extract address info from Netbox, keyed by bare IP so lookups don't
+            # depend on the individual address having the same mask as the parent
+            # prefix (which NetBox does not enforce)
             netbox_addresses = dict()
             for ip in nb.ipam.ip_addresses.filter(parent=str(subnet)):
-                netbox_addresses[str(ip)] = ip
+                netbox_addresses[str(ip).rpartition('/')[0]] = ip
 
             # Routine to mark as DEPRECATED each Netbox entry that does not respond to ping
             for address in IPv4network.hosts(): # for each address of the prefix x.x.x.x/yy...
-		        #self.log_debug(f'checking {address}...')
-                netbox_address = netbox_addresses.get(str(address)+mask)
+                netbox_address = netbox_addresses.get(str(address))
                 if netbox_address != None: # if the ip exists in netbox // if none exists, leave it to discover
                     if str(netbox_address).rpartition('/')[0] in scan.list_of_hosts_found:  # if he is in the list of "alive"
                         pass # do nothing: It exists in NB and is in the pinged list: ok continue, you will see it later when you cycle the ip addresses that have responded whether to update something
-			            #self.log_success(f"L'host {str(netbox_address).rpartition('/')[0]} esiste in netbox ed è stato pingato")
-                    else: # if it exists in netbox but is NOT in the list, mark it as deprecated
+                    elif netbox_address.status.value != 'deprecated': # if it exists in netbox, is NOT in the list, and isn't already deprecated, mark it as deprecated
                         self.log_failure(f"Host {str(netbox_address)} exists in netbox but not responding --> DEPRECATED")
                         nb.ipam.ip_addresses.update([{'id':netbox_address.id, 'status':'deprecated'},])
             ####
@@ -67,7 +67,7 @@ class IpScan(Script):
                 self.log_success(f'IPs found: {scan.list_of_hosts_found}')
             for address1 in scan.list_of_hosts_found: # for each ip in the ping list...
                 ip_mask=str(address1)+mask
-                current_in_netbox = netbox_addresses.get(ip_mask)
+                current_in_netbox = netbox_addresses.get(str(address1))
                 #self.log_debug(f'pinged ip: {address1} mask: {mask} --> {ip_mask} // extracted ip from netbox: {current_in_netbox}')
                 if current_in_netbox != None: # the pinged address is already present in the Netbox, mark it as Active and check the name if it has changed
                     if current_in_netbox.status.value != "active":

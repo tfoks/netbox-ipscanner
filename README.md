@@ -11,7 +11,7 @@ sudo /opt/netbox/upgrade.sh
 sudo systemctl restart netbox netbox-rq
 ```
 2. Copy the script in netbox script directory (usually /opt/netbox/netbox/scripts/).
-3. Create a token in Netbox webgui and copy/paste it in variable TOKEN @ line #4, so the script can write the DB using netbox API.
+3. Create a token in Netbox webgui and set it as the `NETBOX_IPSCANNER_TOKEN` environment variable for the netbox-rq service (e.g. add `NETBOX_IPSCANNER_TOKEN=<your-token>` to `/opt/netbox/netbox.env` or the systemd `EnvironmentFile` used by netbox-rq), then `sudo systemctl restart netbox-rq`. Keeping the token out of the script itself means the script file has no secret to accidentally commit or share.
 4. Replace 'https://your.netbox.address' with your server address in variable NETBOXURL @ line #6.
 
 That's all, you are ready to go :)
