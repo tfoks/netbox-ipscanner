@@ -1,14 +1,24 @@
-import os, pynetbox, urllib3, networkscan, socket, ipaddress
+import ipaddress, networkscan, socket
+from django.core.exceptions import ValidationError
+from django.db import transaction
 from extras.scripts import Script, MultiObjectVar
-from ipam.models import Prefix
+from ipam.choices import IPAddressStatusChoices, PrefixStatusChoices
+from ipam.models import IPAddress, Prefix
+from utilities.exceptions import AbortRequest
 
-TOKEN = os.environ['NETBOX_IPSCANNER_TOKEN']
+# statuses this script must never overwrite
+PROTECTED_STATUSES = (IPAddressStatusChoices.STATUS_RESERVED, IPAddressStatusChoices.STATUS_DHCP)
 
-NETBOXURL='https://your.netbox.address'
 
-PROTECTED_STATUSES = ('reserved', 'dhcp') # statuses this script must never overwrite
+def reverse_lookup(ip):
+    '''
+    Mini function that does DNS reverse lookup with controlled failure
+    '''
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except Exception:
+        return '' # fails gracefully
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning) # disable safety warnings
 
 class IpScan(Script):
     class Meta:
@@ -21,79 +31,84 @@ class IpScan(Script):
         description="Prefixes to scan. Leave empty to scan all prefixes (except those marked Reserved)."
     )
 
+    def save_address(self, ip, **changes):
+        '''
+        Apply changes to an IPAddress and save it. Returns False (and logs why) if NetBox rejects them.
+        '''
+        if ip.pk:
+            ip.snapshot() # record the "before" state for the changelog
+        original = {field: getattr(ip, field) for field in changes}
+        for field, value in changes.items():
+            setattr(ip, field, value)
+        try:
+            with transaction.atomic(): # savepoint, so one rejected address doesn't break the whole run
+                ip.full_clean() # save() alone would skip validation, including CUSTOM_VALIDATORS
+                ip.save()
+        except (ValidationError, AbortRequest) as e:
+            reason = '; '.join(e.messages) if isinstance(e, ValidationError) else e.message
+            self.log_failure(f'Saving {ip} ({changes}) FAILED: {reason}')
+            for field, value in original.items(): # don't let a later save write the rejected values
+                setattr(ip, field, value)
+            return False
+        return True
+
     def run(self, data, commit):
+        # All writes go through the ORM, inside the transaction NetBox wraps around run(). NetBox rolls
+        # it back when "Commit changes" is unticked, so there is no need to check commit here.
 
-        def reverse_lookup(ip):
-            '''
-            Mini function that does DNS reverse lookup with controlled failure
-            '''
-            try:
-                data = socket.gethostbyaddr(ip)
-            except Exception:
-                return '' # fails gracefully
-            if data[0] == '': # if there is no name
-                return ''
-            else:
-                return data[0]
-
-        nb = pynetbox.api(NETBOXURL, token=TOKEN)
-        nb.http_session.verify = False # disable certificate checking
-
-        selected_prefixes = data.get('prefixes')
-        if selected_prefixes: # only scan the prefixes picked in the UI
-            subnets = nb.ipam.prefixes.filter(id=[p.id for p in selected_prefixes])
-        else: # nothing picked, fall back to scanning everything
-            subnets = nb.ipam.prefixes.all()  # extracts all prefixes, in format x.x.x.x/yy
-
-        for subnet in subnets:
-            if str(subnet.status) == 'Reserved': # Do not scan reserved subnets
-                self.log_warning(f"Scan of {subnet.prefix} NOT done (is Reserved)")
+        # Scan everything before writing anything, so no rows stay locked while waiting for pings and DNS
+        results = [] # (prefix, network, {ip: dns name} of the hosts found)
+        for prefix in data.get('prefixes') or Prefix.objects.all(): # nothing picked: scan everything
+            if prefix.status == PrefixStatusChoices.STATUS_RESERVED: # Do not scan reserved subnets
+                self.log_warning(f"Scan of {prefix} NOT done (is Reserved)")
                 continue
-            IPv4network = ipaddress.IPv4Network(subnet)
-            mask = '/'+str(IPv4network.prefixlen)
-            scan = networkscan.Networkscan(subnet)
+            if prefix.prefix.version != 4:
+                self.log_warning(f"Scan of {prefix} NOT done (only IPv4 is supported)")
+                continue
+            scan = networkscan.Networkscan(str(prefix.prefix))
             scan.run()
-            self.log_info(f'Scan of {subnet} done.')
+            self.log_info(f'Scan of {prefix} done.')
+            hosts_found = {ip: reverse_lookup(ip) for ip in scan.list_of_hosts_found}
+            results.append((prefix, ipaddress.IPv4Network(str(prefix.prefix)), hosts_found))
 
-            # extract address info from Netbox, keyed by bare IP so lookups don't
-            # depend on the individual address having the same mask as the parent
-            # prefix (which NetBox does not enforce)
-            netbox_addresses = dict()
-            for ip in nb.ipam.ip_addresses.filter(parent=str(subnet)):
-                netbox_addresses[str(ip).rpartition('/')[0]] = ip
+        for prefix, network, hosts_found in results:
+            self.update_prefix(prefix, network, hosts_found)
 
-            # Routine to mark as DEPRECATED each Netbox entry that does not respond to ping
-            for address in IPv4network.hosts(): # for each address of the prefix x.x.x.x/yy...
-                netbox_address = netbox_addresses.get(str(address))
-                if netbox_address != None: # if the ip exists in netbox // if none exists, leave it to discover
-                    if str(netbox_address).rpartition('/')[0] in scan.list_of_hosts_found:  # if he is in the list of "alive"
-                        pass # do nothing: It exists in NB and is in the pinged list: ok continue, you will see it later when you cycle the ip addresses that have responded whether to update something
-                    elif netbox_address.status.value != 'deprecated' and netbox_address.status.value not in PROTECTED_STATUSES: # if it exists in netbox, is NOT in the list, and isn't already deprecated/protected, mark it as deprecated
-                        self.log_failure(f"Host {str(netbox_address)} exists in netbox but not responding --> DEPRECATED")
-                        nb.ipam.ip_addresses.update([{'id':netbox_address.id, 'status':'deprecated'},])
-            ####
+    def update_prefix(self, prefix, network, hosts_found):
+        # extract address info from Netbox, keyed by bare IP so lookups don't
+        # depend on the individual address having the same mask as the parent
+        # prefix (which NetBox does not enforce)
+        netbox_addresses = {
+            str(ip.address.ip): ip
+            for ip in IPAddress.objects.filter(address__net_host_contained=str(network))
+        }
 
-            if scan.list_of_hosts_found == []:
-                self.log_warning(f'No host found in network {subnet}')
-            else:
-                self.log_success(f'IPs found: {scan.list_of_hosts_found}')
-            for address1 in scan.list_of_hosts_found: # for each ip in the ping list...
-                ip_mask=str(address1)+mask
-                current_in_netbox = netbox_addresses.get(str(address1))
-                #self.log_debug(f'pinged ip: {address1} mask: {mask} --> {ip_mask} // extracted ip from netbox: {current_in_netbox}')
-                if current_in_netbox != None: # the pinged address is already present in the Netbox, mark it as Active and check the name if it has changed
-                    if current_in_netbox.status.value != "active" and current_in_netbox.status.value not in PROTECTED_STATUSES:
-                        nb.ipam.ip_addresses.update([{'id':current_in_netbox.id, 'status':'active'},])
-                    name = reverse_lookup(address1) # name resolution from DNS
-                    if current_in_netbox.dns_name.lower() == name.lower(): # the names in Netbox and DNS match, do nothing
-                        pass
-                    else: # the names in Netbox and in DNS *DO NOT* match --> update Netbox with DNS name
-                        self.log_success(f'Name for {address1} updated to {name}')
-                        nb.ipam.ip_addresses.update([{'id':current_in_netbox.id, 'dns_name':name},])
-                else: # the pinged address is NOT present in Netbox, I have to add it
-                    name = reverse_lookup(address1) # name resolution from DNS
-                    res = nb.ipam.ip_addresses.create(address=ip_mask, status='active', dns_name=name)
-                    if res:
-                        self.log_success(f'Added {address1} - {name}')
-                    else:
-                        self.log_error(f'Adding {address1} - {name} FAILED')
+        # Routine to mark as DEPRECATED each Netbox entry that does not respond to ping
+        for address in network.hosts(): # for each address of the prefix x.x.x.x/yy...
+            ip = netbox_addresses.get(str(address))
+            if ip is None or str(address) in hosts_found: # unknown to Netbox, or alive (handled below)
+                continue
+            if ip.status != IPAddressStatusChoices.STATUS_DEPRECATED and ip.status not in PROTECTED_STATUSES:
+                if self.save_address(ip, status=IPAddressStatusChoices.STATUS_DEPRECATED):
+                    self.log_failure(f"Host {ip} exists in netbox but not responding --> DEPRECATED")
+
+        if not hosts_found:
+            self.log_warning(f'No host found in network {prefix}')
+        else:
+            self.log_success(f'IPs found: {list(hosts_found)}')
+
+        for address, name in hosts_found.items(): # for each ip in the ping list...
+            ip = netbox_addresses.get(address)
+            if ip is None: # the pinged address is NOT present in Netbox, I have to add it
+                ip = IPAddress(address=f'{address}/{network.prefixlen}')
+                if self.save_address(ip, status=IPAddressStatusChoices.STATUS_ACTIVE, dns_name=name):
+                    self.log_success(f'Added {address} - {name}')
+                continue
+            # already present in Netbox: mark it as Active and check the name if it has changed.
+            # Saved separately, so that a name Netbox rejects doesn't also block the status change
+            if ip.status != IPAddressStatusChoices.STATUS_ACTIVE and ip.status not in PROTECTED_STATUSES:
+                if self.save_address(ip, status=IPAddressStatusChoices.STATUS_ACTIVE):
+                    self.log_success(f'Host {ip} is responding --> ACTIVE')
+            if ip.dns_name.lower() != name.lower(): # the names in Netbox and in DNS *DO NOT* match --> update Netbox with DNS name
+                if self.save_address(ip, dns_name=name):
+                    self.log_success(f'Name for {address} updated to {name}')

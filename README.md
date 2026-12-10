@@ -6,47 +6,11 @@ ip scan script for populating IPAM module in Netbox
 ```
 sudo sh -c "echo 'ipcalc' >> /opt/netbox/local_requirements.txt"
 sudo sh -c "echo 'networkscan' >> /opt/netbox/local_requirements.txt"
-sudo sh -c "echo 'pynetbox' >> /opt/netbox/local_requirements.txt"
 sudo /opt/netbox/upgrade.sh
 sudo systemctl restart netbox netbox-rq
 ```
 2. Copy the script in netbox script directory (usually /opt/netbox/netbox/scripts/).
-3. Create a token in Netbox webgui, then make it available as the `NETBOX_IPSCANNER_TOKEN` environment variable. Keeping the token out of the script itself means the script file has no secret to accidentally commit or share.
-
-   1. Create `/opt/netbox/netbox.env` containing:
-
-      ```env
-      NETBOX_IPSCANNER_TOKEN=<your-token>
-      ```
-
-   2. Lock down its permissions, since it holds a secret:
-
-      ```bash
-      sudo chown netbox:netbox /opt/netbox/netbox.env
-      sudo chmod 640 /opt/netbox/netbox.env
-      ```
-
-   3. Wire the file into both the web and worker services via a systemd drop-in override (needed on both: the web process imports the script just to list it in the Scripts UI, and netbox-rq is what actually runs it):
-
-      ```bash
-      sudo systemctl edit netbox.service
-      sudo systemctl edit netbox-rq.service
-      ```
-
-      In each editor, add:
-
-      ```ini
-      [Service]
-      EnvironmentFile=/opt/netbox/netbox.env
-      ```
-
-   4. Apply the changes:
-
-      ```bash
-      sudo systemctl daemon-reload
-      sudo systemctl restart netbox netbox-rq
-      ```
-4. Replace 'https://your.netbox.address' with your server address in variable NETBOXURL @ line #6.
+3. Grant the users who should run the scanner the `extras.run_script` permission. No API token is needed: the script writes directly through Netbox's ORM. Note that Netbox does not check IP address permissions for changes made by a script, so anyone allowed to run it can add and change IP addresses through it.
 
 That's all, you are ready to go :)
 
@@ -56,3 +20,7 @@ That's all, you are ready to go :)
 3. If an address exists in Netbox but is not pingable, it is marked as "Deprecated", if DNS resolution is changed then it's updated.
 4. Subnets marked as "Reserved" are not scanned.
 5. Addresses marked as "Reserved" or "DHCP" in Netbox keep that status regardless of ping result (never flipped to "Active" or "Deprecated"); their DNS name is still kept in sync.
+6. Only IPv4 prefixes are scanned; IPv6 prefixes are skipped with a warning.
+7. If "Commit changes" is unticked, the scan runs and logs what it would do, but Netbox rolls all changes back.
+8. Changes appear in the changelog under the user who ran the script, and are checked against your `CUSTOM_VALIDATORS`. An address that fails validation is logged and skipped.
+9. All prefixes are scanned first and the results are written afterwards, in a single transaction. If the run fails or hits the job timeout (`RQ_DEFAULT_TIMEOUT`, 300 seconds by default), nothing is saved. For large scans, pick fewer prefixes or raise the job timeout.
